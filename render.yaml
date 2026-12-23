@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: sojib-top-up
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: BKASH_NUMBER
+        sync: false
+      - key: NAGAD_NUMBER
+        sync: false
+      - key: ROCKET_NUMBER
+        sync: false
