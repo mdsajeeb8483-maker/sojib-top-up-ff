@@ -183,7 +183,81 @@ let walletReady = (async () => {
     console.log(`✅ Upstash থেকে ${users.length}টি অ্যাকাউন্ট ও ${walletRequests.length}টি ওয়ালেট রিকোয়েস্ট লোড হয়েছে`);
   } catch (err) { console.error('⚠️  Upstash থেকে ওয়ালেট ডেটা লোড ব্যর্থ:', err.message); }
 })();
+
+// ===== দুই সার্ভিসের মধ্যে সিঙ্ক =====
+// একই Upstash ব্যবহার করা অন্য Render সার্ভিসে নতুন অর্ডার/ব্যালেন্স বদল হলে
+// এই সার্ভিসের মেমোরি ক্যাশ পুরোনো থেকে যায়। তাই পড়ার আগে Upstash থেকে
+// আবার লোড করা হয় (৫ সেকেন্ডের ছোট ক্যাশ; অ্যাডমিন/লগইনে force রিফ্রেশ)।
+function parseHash(flat) {
+  const loaded = [];
+  for (let i = 0; i + 1 < (flat || []).length; i += 2) {
+    try { loaded.push(JSON.parse(flat[i + 1])); } catch {}
+  }
+  return loaded;
+}
+function mergeLatest(current, loaded, keyOf) {
+  // মুছে ফেলার ব্যবস্থা নেই, তাই union নিরাপদ; সংঘাতে নতুন updatedAt জেতে
+  // (নিজের সার্ভিসে সদ্য সেভ করা বদল পুরোনো স্ন্যাপশটে হারিয়ে যাবে না)।
+  const byKey = new Map();
+  for (const item of [...loaded, ...current]) {
+    const key = keyOf(item);
+    const prev = byKey.get(key);
+    if (!prev || String(item.updatedAt || item.createdAt || '') >= String(prev.updatedAt || prev.createdAt || '')) {
+      byKey.set(key, item);
+    }
+  }
+  return [...byKey.values()];
+}
+let ordersRefreshedAt = 0, ordersRefreshing = null;
+async function refreshOrders(force = false) {
+  if (!PERSISTENT_STORAGE) return;
+  await ordersReady;
+  if (!force && Date.now() - ordersRefreshedAt < 5000) return;
+  if (ordersRefreshing) {
+    await ordersRefreshing;
+    if (!force || ordersRefreshing) return ordersRefreshing;
+  }
+  ordersRefreshing = (async () => {
+    try {
+      const loaded = parseHash(await upstash(['HGETALL', ORDERS_HASH]));
+      orders = mergeLatest(orders, loaded, o => o.orderId)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    } catch (err) { console.error('⚠️  Upstash থেকে অর্ডার রিফ্রেশ ব্যর্থ:', err.message); }
+    ordersRefreshedAt = Date.now();
+    ordersRefreshing = null;
+  })();
+  return ordersRefreshing;
+}
+let walletRefreshedAt = 0, walletRefreshing = null;
+async function refreshWallet(force = false) {
+  if (!PERSISTENT_STORAGE) return;
+  await walletReady;
+  if (!force && Date.now() - walletRefreshedAt < 5000) return;
+  if (walletRefreshing) {
+    await walletRefreshing;
+    if (!force || walletRefreshing) return walletRefreshing;
+  }
+  walletRefreshing = (async () => {
+    try {
+      const [usersFlat, walletFlat] = await Promise.all([
+        upstash(['HGETALL', USERS_HASH]),
+        upstash(['HGETALL', WALLET_HASH])
+      ]);
+      users = mergeLatest(users, parseHash(usersFlat), u => u.usernameLower);
+      walletRequests = mergeLatest(walletRequests, parseHash(walletFlat), r => r.requestId)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    } catch (err) { console.error('⚠️  Upstash থেকে ওয়ালেট রিফ্রেশ ব্যর্থ:', err.message); }
+    walletRefreshedAt = Date.now();
+    walletRefreshing = null;
+  })();
+  return walletRefreshing;
+}
+async function refreshAll(force = false) {
+  await Promise.all([refreshOrders(force), refreshWallet(force)]);
+}
+
 async function persistUser(user) {
+  user.updatedAt = new Date().toISOString();
   if (PERSISTENT_STORAGE) { await walletReady; await upstash(['HSET', USERS_HASH, user.usernameLower, JSON.stringify(user)]); }
   else saveJsonFile(USERS_FILE, users);
 }
@@ -316,7 +390,7 @@ async function handleApi(req, res, url) {
 
   // সর্বশেষ টপ-আপ (পাবলিক, স্যানিটাইজড — UID/ফোন/TrxID দেখানো হয় না)
   if (req.method === 'GET' && url.pathname === '/api/recent-topups') {
-    await ordersReady;
+    await refreshOrders();
     const sorted = [...orders].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     const delivered = sorted.filter(o => String(o.status || '').startsWith('delivered'));
     const pool = delivered.length ? delivered : sorted.filter(o => o.status === 'verified' || String(o.status || '').startsWith('delivered'));
@@ -381,7 +455,7 @@ async function handleApi(req, res, url) {
 
   // ===== কাস্টমার অ্যাকাউন্ট (ইউজারনেম + পাসওয়ার্ড) =====
   if (req.method === 'POST' && url.pathname === '/api/auth/register') {
-    await walletReady;
+    await refreshWallet(true);
     const body = await readBody(req);
     const username = clean(body.username, 30);
     const password = String(body.password || '');
@@ -398,7 +472,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 201, { token: signSession({ username: user.username }), user: publicUser(user) });
   }
   if (req.method === 'POST' && url.pathname === '/api/auth/login') {
-    await walletReady;
+    await refreshWallet(true);
     const body = await readBody(req);
     const user = findUser(clean(body.username, 30));
     if (!user || !checkPassword(String(body.password || ''), user)) {
@@ -407,14 +481,14 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { token: signSession({ username: user.username }), user: publicUser(user) });
   }
   if (req.method === 'GET' && url.pathname === '/api/wallet/me') {
-    await walletReady;
+    await refreshWallet();
     const user = walletUser(req);
     if (!user) return sendJson(res, 401, { error: 'আগে লগইন করুন।' });
     const mine = walletRequests.filter(r => r.usernameLower === user.usernameLower).slice(0, 20);
     return sendJson(res, 200, { user: publicUser(user), requests: mine });
   }
   if (req.method === 'GET' && url.pathname === '/api/wallet/history') {
-    await walletReady;
+    await refreshWallet();
     const user = walletUser(req);
     if (!user) return sendJson(res, 401, { error: 'আগে লগইন করুন।' });
     const mine = walletRequests
@@ -425,7 +499,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { requests: mine });
   }
   if (req.method === 'GET' && url.pathname === '/api/wallet/completed-topups') {
-    await walletReady; await ordersReady;
+    await refreshAll();
     const user = walletUser(req);
     if (!user) return sendJson(res, 401, { error: 'আগে লগইন করুন।' });
     const items = orders
@@ -448,7 +522,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { items });
   }
   if (req.method === 'POST' && url.pathname === '/api/wallet/add-money') {
-    await walletReady; await ordersReady;
+    await refreshAll(true);
     const user = walletUser(req);
     if (!user) return sendJson(res, 401, { error: 'টাকা অ্যাড করতে আগে লগইন করুন।' });
     const body = await readBody(req);
@@ -481,7 +555,7 @@ async function handleApi(req, res, url) {
 
   // নতুন অর্ডার
   if (req.method === 'POST' && url.pathname === '/api/orders') {
-    await ordersReady; await walletReady;
+    await refreshAll(true);
     const customer = sessionUser(req);
     if (GOOGLE_CLIENT_ID && LOGIN_REQUIRED && !customer) {
       return sendJson(res, 401, { error: 'অর্ডার করতে আগে Gmail দিয়ে লগইন করুন।' });
@@ -546,7 +620,7 @@ async function handleApi(req, res, url) {
   // অর্ডারের অবস্থা দেখা (অর্ডার নম্বর + মোবাইল নম্বর মিলতে হবে)
   const statusMatch = url.pathname.match(/^\/api\/orders\/([\w-]+)$/);
   if (req.method === 'GET' && statusMatch) {
-    await ordersReady;
+    await refreshOrders();
     const order = orders.find(o => o.orderId === statusMatch[1]);
     if (!order) return sendJson(res, 404, { error: 'অর্ডার পাওয়া যায়নি — নম্বর দুটি মিলিয়ে দেখুন।' });
     return sendJson(res, 200, { order });
@@ -555,7 +629,7 @@ async function handleApi(req, res, url) {
   // ===== অ্যাডমিন =====
   if (url.pathname.startsWith('/api/admin/')) {
     if (!isAdmin(req)) return sendJson(res, 401, { error: 'অ্যাডমিন টোকেন ভুল।' });
-    await ordersReady; await walletReady;
+    await refreshAll(true);
 
     if (req.method === 'GET' && url.pathname === '/api/admin/orders') {
       return sendJson(res, 200, { orders });
